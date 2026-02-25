@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Grid Trading MVP</title>
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; max-width: 980px; }
+      .row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+      input, button { padding: 6px 10px; }
+      .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin-top: 12px; }
+      .error-banner { border: 1px solid #f5c2c7; background: #f8d7da; color: #842029; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; display: none; }
+      table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      th, td { border-bottom: 1px solid #eee; text-align: left; padding: 6px; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </head>
+  <body>
+    <h2>Crypto Grid Trading MVP</h2>
+    <div id="error_banner" class="error-banner"></div>
+
+    <div class="card">
+      <div class="row">
+        <label>lower <input id="lower" type="number" value="90" step="0.1" /></label>
+        <label>upper <input id="upper" type="number" value="110" step="0.1" /></label>
+        <label>levels <input id="levels" type="number" value="11" /></label>
+        <label>order_size <input id="order_size" type="number" value="1" step="0.1" /></label>
+        <label>initial_cash <input id="initial_cash" type="number" value="10000" step="1" /></label>
+        <label>debounce_ticks <input id="debounce_ticks" type="number" value="2" min="0" step="1" /></label>
+        <button onclick="resetBot()">重置策略</button>
+      </div>
+      <div class="row">
+        <label>手动价格 <input id="manual_price" type="number" value="100" step="0.01" /></label>
+        <button onclick="pushTick()">推送Tick</button>
+      </div>
+      <div class="row">
+        <label>模拟步数 <input id="steps" type="number" value="200" /></label>
+        <label>波动率 <input id="volatility" type="number" value="0.01" step="0.001" /></label>
+        <label>seed <input id="seed" type="number" value="42" /></label>
+        <button onclick="simulate()">随机模拟</button>
+      </div>
+      <div class="row">
+        <label>symbol <input id="bt_symbol" type="text" value="BTCUSDT" /></label>
+        <label>start <input id="bt_start" type="datetime-local" value="2024-01-01T00:00" /></label>
+        <label>end <input id="bt_end" type="datetime-local" value="2024-01-02T00:00" /></label>
+        <label>precision
+          <select id="bt_precision">
+            <option value="coarse">coarse(1m)</option>
+            <option value="medium">medium(aggTrades->1s)</option>
+            <option value="high">high(aggTrades tick)</option>
+          </select>
+        </label>
+        <label><input id="bt_enable_fee" type="checkbox" checked /> fee</label>
+        <label>fee_rate <input id="bt_fee_rate" type="number" value="0.0004" step="0.0001" min="0" /></label>
+        <label><input id="bt_enable_funding" type="checkbox" /> funding</label>
+        <label>funding_rate <input id="bt_funding_rate" type="number" value="0.0001" step="0.0001" min="0" /></label>
+        <label><input id="bt_use_cache" type="checkbox" checked /> local_cache</label>
+        <label>cache_dir <input id="bt_cache_dir" type="text" value="data/binance_futures" /></label>
+        <label><input id="bt_prefer_vision" type="checkbox" checked /> prefer_vision_bulk</label>
+        <label><input id="bt_api_fallback" type="checkbox" checked /> allow_api_fallback</label>
+        <button onclick="runBinanceBacktest()">Binance期货回测</button>
+        <button onclick="importVisionThenFill()">预下载(vision→api补齐)</button>
+      </div>
+      <div class="row">
+        <label>cache symbol <input id="cm_symbol" type="text" value="BTCUSDT" /></label>
+        <label>cache precision
+          <select id="cm_precision">
+            <option value="coarse">coarse</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label>cache day <input id="cm_day" type="date" value="2024-01-01" /></label>
+        <button onclick="viewCacheCoverage()">查看缓存覆盖</button>
+        <button onclick="clearCacheDay()">清理当天缓存</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>状态</h3>
+      <pre id="state" class="mono"></pre>
+    </div>
+
+    <div class="card">
+      <h3>最近交易</h3>
+      <table>
+        <thead><tr><th>tick</th><th>side</th><th>price</th><th>qty</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3>最近 Tick 价格</h3>
+      <table>
+        <thead><tr><th>tick</th><th>price</th></tr></thead>
+        <tbody id="ticks"></tbody>
+      </table>
+    </div>
+
+    <script>
+      function showError(message) {
+        const banner = document.getElementById('error_banner');
+        banner.textContent = message || '发生未知错误';
+        banner.style.display = 'block';
+      }
+
+      function clearError() {
+        const banner = document.getElementById('error_banner');
+        banner.textContent = '';
+        banner.style.display = 'none';
+      }
+
+      async function requestJson(url, options) {
+        const res = await fetch(url, options);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.description || '请求失败');
+        }
+        return data;
+      }
+
+      function getNumber(id, label) {
+        const raw = document.getElementById(id).value;
+        const value = Number(raw);
+        if (!Number.isFinite(value)) {
+          throw new Error(`${label} 必须是有效数字`);
+        }
+        return value;
+      }
+
+      function validateCoreConfig() {
+        const lower = getNumber('lower', 'lower');
+        const upper = getNumber('upper', 'upper');
+        const levels = getNumber('levels', 'levels');
+        const orderSize = getNumber('order_size', 'order_size');
+        const initialCash = getNumber('initial_cash', 'initial_cash');
+        const debounceTicks = getNumber('debounce_ticks', 'debounce_ticks');
+
+        if (lower <= 0) throw new Error('lower 必须大于 0');
+        if (upper <= lower) throw new Error('upper 必须大于 lower');
+        if (!Number.isInteger(levels) || levels < 2) throw new Error('levels 必须是 >= 2 的整数');
+        if (orderSize <= 0) throw new Error('order_size 必须大于 0');
+        if (initialCash < 0) throw new Error('initial_cash 不能小于 0');
+        if (!Number.isInteger(debounceTicks) || debounceTicks < 0) throw new Error('debounce_ticks 必须是 >= 0 的整数');
+
+        return {
+          lower,
+          upper,
+          levels,
+          order_size: orderSize,
+          initial_cash: initialCash,
+          debounce_ticks: debounceTicks,
+        };
+      }
+
+      function validateManualTick() {
+        const price = getNumber('manual_price', '手动价格');
+        if (price <= 0) throw new Error('手动价格必须大于 0');
+        return { price };
+      }
+
+      function validateSimulationInput() {
+        const steps = getNumber('steps', '模拟步数');
+        const volatility = getNumber('volatility', '波动率');
+        const seedRaw = document.getElementById('seed').value.trim();
+
+        if (!Number.isInteger(steps) || steps < 1) throw new Error('模拟步数必须是 >= 1 的整数');
+        if (volatility <= 0) throw new Error('波动率必须大于 0');
+        if (seedRaw && !Number.isInteger(Number(seedRaw))) throw new Error('seed 必须是整数');
+
+        return {
+          steps,
+          volatility,
+          seed: seedRaw ? Number(seedRaw) : null,
+        };
+      }
+
+      function validateBacktestInput() {
+        const core = validateCoreConfig();
+        const symbol = document.getElementById('bt_symbol').value.trim().toUpperCase();
+        const precision = document.getElementById('bt_precision').value;
+        const startLocal = document.getElementById('bt_start').value;
+        const endLocal = document.getElementById('bt_end').value;
+        const enableFee = document.getElementById('bt_enable_fee').checked;
+        const feeRate = getNumber('bt_fee_rate', 'fee_rate');
+        const enableFunding = document.getElementById('bt_enable_funding').checked;
+        const fundingRate = getNumber('bt_funding_rate', 'funding_rate');
+        const useLocalCache = document.getElementById('bt_use_cache').checked;
+        const cacheDir = document.getElementById('bt_cache_dir').value.trim();
+        const preferVisionBulk = document.getElementById('bt_prefer_vision').checked;
+        const allowApiFallback = document.getElementById('bt_api_fallback').checked;
+
+        if (!symbol || !/^[A-Z0-9_]{3,30}$/.test(symbol)) throw new Error('symbol 格式不正确（示例：BTCUSDT）');
+        if (!['coarse', 'medium', 'high'].includes(precision)) throw new Error('precision 必须是 coarse / medium / high');
+        if (!startLocal || !endLocal) throw new Error('start 和 end 必填');
+
+        const startMs = new Date(startLocal).getTime();
+        const endMs = new Date(endLocal).getTime();
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) throw new Error('start/end 时间格式不正确');
+        if (endMs <= startMs) throw new Error('end 必须大于 start');
+
+        if (feeRate < 0) throw new Error('fee_rate 不能小于 0');
+        if (fundingRate < 0) throw new Error('funding_rate 不能小于 0');
+        if (enableFee && feeRate === 0) throw new Error('已开启 fee，请设置 fee_rate > 0');
+        if (enableFunding && fundingRate === 0) throw new Error('已开启 funding，请设置 funding_rate > 0');
+        if (useLocalCache && !cacheDir) throw new Error('启用本地缓存时 cache_dir 不能为空');
+        if (!useLocalCache && !allowApiFallback) throw new Error('未启用本地缓存时必须允许 API 拉取');
+
+        return {
+          ...core,
+          symbol,
+          precision,
+          start_time: toIsoUtc(startLocal),
+          end_time: toIsoUtc(endLocal),
+          enable_fee: enableFee,
+          fee_rate: feeRate,
+          enable_funding: enableFunding,
+          funding_rate: fundingRate,
+          use_local_cache: useLocalCache,
+          cache_dir: cacheDir || null,
+          prefer_vision_bulk: preferVisionBulk,
+          allow_api_fallback: allowApiFallback,
+        };
+      }
+
+      async function getState() {
+        return await requestJson('/api/state');
+      }
+
+      async function resetBot() {
+        let payload;
+        try {
+          payload = validateCoreConfig();
+        } catch (err) {
+          showError(err.message);
+          return;
+        }
+        try {
+          const data = await requestJson('/api/reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          clearError();
+          render(data);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function pushTick() {
+        let payload;
+        try {
+          payload = validateManualTick();
+        } catch (err) {
+          showError(err.message);
+          return;
+        }
+        try {
+          const data = await requestJson('/api/tick', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          clearError();
+          render(data);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function simulate() {
+        let payload;
+        try {
+          payload = validateSimulationInput();
+        } catch (err) {
+          showError(err.message);
+          return;
+        }
+        try {
+          const data = await requestJson('/api/simulate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          clearError();
+          render(data);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function toIsoUtc(localText) {
+        if (!localText) return null;
+        return new Date(localText).toISOString();
+      }
+
+      async function runBinanceBacktest() {
+        let payload;
+        try {
+          payload = validateBacktestInput();
+        } catch (err) {
+          showError(err.message);
+          return;
+        }
+        try {
+          const data = await requestJson('/api/backtest/binance', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          clearError();
+          render(data);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function importVisionThenFill() {
+        const symbol = document.getElementById('bt_symbol').value.trim().toUpperCase();
+        const precision = document.getElementById('bt_precision').value;
+        const startLocal = document.getElementById('bt_start').value;
+        const endLocal = document.getElementById('bt_end').value;
+        const cacheDir = document.getElementById('bt_cache_dir').value.trim();
+
+        if (!symbol) {
+          showError('symbol 不能为空');
+          return;
+        }
+        if (!['medium', 'high'].includes(precision)) {
+          showError('预下载仅支持 medium/high');
+          return;
+        }
+        if (!startLocal || !endLocal) {
+          showError('start/end 必填');
+          return;
+        }
+        const startMs = new Date(startLocal).getTime();
+        const endMs = new Date(endLocal).getTime();
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+          showError('时间范围不合法');
+          return;
+        }
+
+        try {
+          const data = await requestJson('/api/cache/import/vision', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              symbol,
+              precision,
+              start_time: toIsoUtc(startLocal),
+              end_time: toIsoUtc(endLocal),
+              cache_dir: cacheDir || null,
+            }),
+          });
+          clearError();
+          const current = document.getElementById('state').textContent;
+          let parsed = {};
+          try { parsed = JSON.parse(current || '{}'); } catch (_) { parsed = {}; }
+          parsed.vision_import = data;
+          document.getElementById('state').textContent = JSON.stringify(parsed, null, 2);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function viewCacheCoverage() {
+        const symbol = document.getElementById('cm_symbol').value.trim().toUpperCase();
+        const precision = document.getElementById('cm_precision').value;
+        const day = document.getElementById('cm_day').value;
+        const cacheDir = document.getElementById('bt_cache_dir').value.trim();
+
+        if (!symbol) {
+          showError('cache symbol 不能为空');
+          return;
+        }
+        if (!day) {
+          showError('cache day 不能为空');
+          return;
+        }
+
+        const query = new URLSearchParams({ symbol, precision, day });
+        if (cacheDir) query.set('cache_dir', cacheDir);
+        try {
+          const data = await requestJson(`/api/cache/coverage?${query.toString()}`);
+          clearError();
+          const current = document.getElementById('state').textContent;
+          let parsed = {};
+          try { parsed = JSON.parse(current || '{}'); } catch (_) { parsed = {}; }
+          parsed.cache_coverage = data;
+          document.getElementById('state').textContent = JSON.stringify(parsed, null, 2);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function clearCacheDay() {
+        const symbol = document.getElementById('cm_symbol').value.trim().toUpperCase();
+        const precision = document.getElementById('cm_precision').value;
+        const day = document.getElementById('cm_day').value;
+        const cacheDir = document.getElementById('bt_cache_dir').value.trim();
+
+        if (!symbol) {
+          showError('cache symbol 不能为空');
+          return;
+        }
+        if (!day) {
+          showError('cache day 不能为空');
+          return;
+        }
+
+        try {
+          const data = await requestJson('/api/cache/clear', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              symbol,
+              precision,
+              day,
+              cache_dir: cacheDir || null,
+            }),
+          });
+          clearError();
+          const current = document.getElementById('state').textContent;
+          let parsed = {};
+          try { parsed = JSON.parse(current || '{}'); } catch (_) { parsed = {}; }
+          parsed.cache_clear = data;
+          document.getElementById('state').textContent = JSON.stringify(parsed, null, 2);
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function render(data) {
+        const short = {
+          tick_count: data.tick_count,
+          last_price: data.last_price,
+          cash: data.cash,
+          position: data.position,
+          equity: data.equity,
+          trade_count: data.trade_count,
+          grid_lines: data.grid_lines,
+          simulated_count: data.simulated_count,
+          backtest: data.backtest,
+        };
+        document.getElementById('state').textContent = JSON.stringify(short, null, 2);
+
+        const tbody = document.getElementById('trades');
+        tbody.innerHTML = '';
+        for (const t of (data.trades || []).slice().reverse()) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `<td>${t.tick}</td><td>${t.side}</td><td>${t.price}</td><td>${t.qty}</td>`;
+          tbody.appendChild(tr);
+        }
+
+        const tickBody = document.getElementById('ticks');
+        tickBody.innerHTML = '';
+        for (const item of (data.ticks || []).slice().reverse()) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `<td>${item.tick}</td><td>${item.price}</td>`;
+          tickBody.appendChild(tr);
+        }
+      }
+
+      getState().then(data => {
+        clearError();
+        render(data);
+      }).catch(err => showError(err.message));
+    </script>
+  </body>
+</html>
